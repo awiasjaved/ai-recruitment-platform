@@ -93,13 +93,13 @@ const register = async (req, res) => {
 // ============================================
 const login = async (req, res) => {
     try {
-        const { email, password } = req.body;
+        const { email, password } = req.body || {};
 
         // Validation
         if (!email || !password) {
             return res.status(400).json({ 
                 success: false,
-                message: 'Email aur password are required' 
+                message: 'Email and password are required.'
             });
         }
 
@@ -112,7 +112,7 @@ const login = async (req, res) => {
         if (users.length === 0) {
             return res.status(401).json({ 
                 success: false,
-                message: 'Wrong Cridentials' 
+                message: 'Invalid email or password.'
             });
         }
 
@@ -130,9 +130,9 @@ const login = async (req, res) => {
         const isMatch = await bcrypt.compare(password, user.password);
 
         if (!isMatch) {
-            return res.status(401).json({ 
+            return res.status(401).json({
                 success: false,
-                message: 'Wrong Cridentials' 
+                message: 'Invalid email or password.'
             });
         }
 
@@ -149,8 +149,7 @@ const login = async (req, res) => {
         console.error('Login error:', error.message);
         res.status(500).json({ 
             success: false,
-            message: 'Server error', 
-            error: error.message 
+            message: 'Server error'
         });
     }
 };
