@@ -1,7 +1,6 @@
 const jwt = require('jsonwebtoken');
-const db = require('../config/db');
 
-const protect = async (req, res, next) => {
+const createProtectMiddleware = (database, jwtClient = jwt) => async (req, res, next) => {
     try {
         let token;
 
@@ -18,18 +17,18 @@ const protect = async (req, res, next) => {
         }
 
         // verify token
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        const decoded = jwtClient.verify(token, process.env.JWT_SECRET);
 
         // Get user from token
-        const [users] = await db.query(
-            'SELECT id, name, email, role FROM users WHERE id = ?',
+        const [users] = await database.query(
+            'SELECT id, name, email, role, is_active FROM users WHERE id = ?',
             [decoded.id]
         );
 
-        if (users.length === 0) {
+        if (users.length === 0 || Number(users[0].is_active) !== 1) {
             return res.status(401).json({ 
                 success: false,
-                message: 'User not Exist' 
+                message: users.length === 0 ? 'User not Exist' : 'User account is inactive'
             });
         }
 
@@ -42,6 +41,15 @@ const protect = async (req, res, next) => {
             message: 'Token invalid ya expired', 
         });
     }
+};
+
+let defaultProtect;
+const protect = (req, res, next) => {
+    if (!defaultProtect) {
+        defaultProtect = createProtectMiddleware(require('../config/db'));
+    }
+
+    return defaultProtect(req, res, next);
 };
 
 // Role check middleware
@@ -57,4 +65,4 @@ const authorize = (...roles) => {
     };
 };
 
-module.exports = { protect, authorize };
+module.exports = { protect, authorize, createProtectMiddleware };

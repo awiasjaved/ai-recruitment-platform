@@ -2,6 +2,14 @@ const db = require('../config/db');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { evaluateAnswer } = require('../services/answerEvaluator');
+const { claimEvaluation, markEvaluationFailed } = require('../services/evaluationClaims');
+const getEvaluationReviewStatus = require('../services/evaluationReview');
+const createInterviewNotifier = require('../services/interviewNotifier');
+const createBehaviorLogHandler = require('../services/behaviorLogHandler');
+const interviewRubrics = require('../config/interviewRubrics');
+
+const notifyInterviewProvider = createInterviewNotifier(db);
 
 // ============================================
 // MULTER SETUP - Video Upload ke liye
@@ -99,6 +107,25 @@ const interviewQuestions = {
     ]
 };
 
+for (const questions of Object.values(interviewQuestions)) {
+    for (const [index, question] of questions.entries()) {
+        const rubric = interviewRubrics[Object.keys(interviewQuestions).find(domain =>
+            interviewQuestions[domain] === questions
+        )]?.[question];
+        if (!rubric) {
+            throw new Error(`Missing interview rubric for question: ${question}`);
+        }
+
+        questions[index] = {
+            question,
+            type: 'subjective',
+            marks: 5,
+            ...rubric,
+            manual_configuration_required: false
+        };
+    }
+}
+
 // ============================================
 // INTERVIEW Start
 // POST /api/interview/start
@@ -138,8 +165,9 @@ const startInterview = async (req, res) => {
         }
 
         // Select Questions
-        const domain = skill_domain ? skill_domain.toLowerCase() : 'default';
-        const questions = interviewQuestions[domain] || interviewQuestions['default'];
+        const requestedDomain = skill_domain ? skill_domain.toLowerCase() : 'default';
+        const domain = interviewQuestions[requestedDomain] ? requestedDomain : 'default';
+        const questions = interviewQuestions[domain];
 
         // Interview Save in database 
         const [result] = await db.query(
@@ -147,6 +175,8 @@ const startInterview = async (req, res) => {
              VALUES (?, ?, ?, 'pending')`,
             [seekerId, job_id || null, JSON.stringify({ questions, answers: [] })]
         );
+
+        const questionsForClient = questions.map(question => question.question);
 
         res.status(201).json({
             success: true,
@@ -159,7 +189,7 @@ const startInterview = async (req, res) => {
                 'Seedha camera ki taraf dekho',
                 'Har sawaal ka jawab 1-2 minute mein do'
             ],
-            questions
+            questions: questionsForClient
         });
 
     } catch (error) {
@@ -199,24 +229,56 @@ const saveResponse = async (req, res) => {
         const interview = interviews[0];
         const responses = JSON.parse(interview.responses);
 
+        const questionIndex = Number(question_index);
+        if (!Number.isInteger(questionIndex) ||
+            questionIndex < 0 ||
+            questionIndex >= responses.questions.length ||
+            typeof answer !== 'string') {
+            return res.status(400).json({
+                success: false,
+                message: 'Valid question index and answer are required'
+            });
+        }
+
+        if (interview.status === 'completed' || interview.evaluation_status === 'evaluating' ||
+            interview.evaluation_status === 'completed') {
+            return res.status(409).json({
+                success: false,
+                message: 'Completed interviews cannot accept more responses'
+            });
+        }
+
+        const question = responses.questions[questionIndex];
+        const questionText = typeof question === 'string' ? question : question.question;
+
         // Answer save 
         if (!responses.answers) responses.answers = [];
-        responses.answers[question_index] = {
-            question: responses.questions[question_index],
+        responses.answers[questionIndex] = {
+            question: questionText,
             answer,
             timestamp: new Date()
         };
 
-        await db.query(
-            'UPDATE interviews SET responses = ? WHERE id = ?',
+        const [updated] = await db.query(
+            `UPDATE interviews SET responses = ?, evaluation_status = 'not_started'
+             WHERE id = ? AND status = 'pending'
+             AND evaluation_status IN ('not_started', 'failed')`,
             [JSON.stringify(responses), interviewId]
         );
+        if (updated.affectedRows !== 1) {
+            return res.status(409).json({
+                success: false,
+                message: 'Interview evaluation has started; response cannot be changed'
+            });
+        }
 
         res.status(200).json({
             success: true,
             message: 'Response save ho gaya',
-            next_question: question_index + 1 < responses.questions.length
-                ? responses.questions[question_index + 1]
+            next_question: questionIndex + 1 < responses.questions.length
+                ? (typeof responses.questions[questionIndex + 1] === 'string'
+                    ? responses.questions[questionIndex + 1]
+                    : responses.questions[questionIndex + 1].question)
                 : null
         });
 
@@ -296,6 +358,8 @@ const uploadInterviewVideo = async (req, res) => {
 // PUT /api/interview/complete/:id
 // ============================================
 const completeInterview = async (req, res) => {
+    let evaluationClaimToken = null;
+
     try {
         const interviewId = req.params.id;
 
@@ -313,35 +377,88 @@ const completeInterview = async (req, res) => {
             });
         }
 
-        await db.query(
-            `UPDATE interviews SET status = 'completed' WHERE id = ?`,
-            [interviewId]
-        );
-
-        // send notification to provider if job_id exist
-        if (interviews[0].job_id) {
-            const [jobs] = await db.query(
-                `SELECT j.*, jpp.user_id as provider_user_id, u.name as seeker_name
-                 FROM jobs j
-                 JOIN job_provider_profiles jpp ON j.provider_id = jpp.id
-                 JOIN interviews i ON i.job_id = j.id
-                 JOIN job_seeker_profiles jsp ON i.seeker_id = jsp.id
-                 JOIN users u ON jsp.user_id = u.id
-                 WHERE j.id = ? AND i.id = ?`,
-                [interviews[0].job_id, interviewId]
-            );
-
-            if (jobs.length > 0) {
-                await db.query(
-                    `INSERT INTO notifications (user_id, message, type) VALUES (?, ?, ?)`,
-                    [
-                        jobs[0].provider_user_id,
-                        `${jobs[0].seeker_name} has completed the interview for your job "${jobs[0].title}"!`,
-                        'candidate_match'
-                    ]
-                );
-            }
+        if (interviews[0].status === 'completed') {
+            return res.status(200).json({
+                success: true,
+                message: 'Interview complete ho gayi! HR jald hi review karega.'
+            });
         }
+
+        evaluationClaimToken = await claimEvaluation(db, 'interviews', interviewId);
+        if (!evaluationClaimToken) {
+            return res.status(409).json({
+                success: false,
+                message: 'Interview evaluation is already in progress'
+            });
+        }
+
+        const [latestInterviews] = await db.query(
+            `SELECT responses FROM interviews
+             WHERE id = ? AND evaluation_status = 'evaluating'
+             AND evaluation_claim_token = ?`,
+            [interviewId, evaluationClaimToken]
+        );
+        if (latestInterviews.length === 0) {
+            throw new Error('Interview evaluation claim was lost');
+        }
+
+        const responses = JSON.parse(latestInterviews[0].responses);
+        const questions = Array.isArray(responses.questions) ? responses.questions : [];
+        const savedAnswers = Array.isArray(responses.answers) ? responses.answers : [];
+        let obtainedMarks = 0;
+        let maxMarks = 0;
+        let needsManualReview = false;
+        const evaluatedAnswers = [];
+
+        for (const [index, questionValue] of questions.entries()) {
+            const question = typeof questionValue === 'string'
+                ? { question: questionValue, marks: 5, manual_configuration_required: true }
+                : questionValue;
+            const savedAnswer = savedAnswers[index] || {};
+            const evaluation = await evaluateAnswer(question, savedAnswer.answer);
+            maxMarks += evaluation.max_marks;
+            if (evaluation.marks_obtained === null) {
+                needsManualReview = true;
+            } else {
+                obtainedMarks += evaluation.marks_obtained;
+            }
+
+            evaluatedAnswers.push({
+                question: question.question,
+                answer: savedAnswer.answer || '',
+                timestamp: savedAnswer.timestamp || null,
+                ...evaluation
+            });
+        }
+
+        responses.answers = evaluatedAnswers;
+        const reviewStatus = getEvaluationReviewStatus(evaluatedAnswers, needsManualReview, maxMarks);
+        const score = needsManualReview || maxMarks === 0
+            ? null
+            : Math.round((obtainedMarks / maxMarks) * 100);
+        const [updated] = await db.query(
+            `UPDATE interviews SET responses = ?, score = ?, obtained_marks = ?,
+             max_marks = ?, review_status = ?, evaluation_status = 'completed',
+             status = 'completed', evaluation_started_at = NULL,
+             evaluation_claim_token = NULL
+             WHERE id = ? AND status = 'pending' AND evaluation_status = 'evaluating'
+             AND evaluation_claim_token = ?`,
+            [
+                JSON.stringify(responses),
+                score,
+                obtainedMarks,
+                maxMarks,
+                reviewStatus,
+                interviewId,
+                evaluationClaimToken
+            ]
+        );
+        if (updated.affectedRows !== 1) {
+            throw new Error('Interview evaluation claim was lost before results could be saved');
+        }
+        evaluationClaimToken = null;
+
+        await notifyInterviewProvider(interviews[0].job_id, interviewId);
 
         res.status(200).json({
             success: true,
@@ -350,6 +467,18 @@ const completeInterview = async (req, res) => {
 
     } catch (error) {
         console.error('CompleteInterview error:', error.message);
+        if (evaluationClaimToken) {
+            try {
+                await markEvaluationFailed(db, 'interviews', req.params.id, evaluationClaimToken);
+            } catch (resetError) {
+                console.error('CompleteInterview evaluation reset error:', resetError.message);
+            }
+
+            return res.status(503).json({
+                success: false,
+                message: 'Interview evaluation failed. Please retry completion.'
+            });
+        }
         res.status(500).json({
             success: false,
             message: 'Server error',
@@ -362,47 +491,7 @@ const completeInterview = async (req, res) => {
 // BEHAVIOR LOG SAVE (Webcam monitoring)
 // POST /api/interview/behavior/:id
 // ============================================
-const saveBehaviorLog = async (req, res) => {
-    try {
-        const { behavior_type } = req.body;
-        const interviewId = req.params.id;
-
-        const validBehaviors = ['looking_away', 'multiple_faces', 'excessive_movement'];
-
-        if (!validBehaviors.includes(behavior_type)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Behavior type galat hai'
-            });
-        }
-
-        await db.query(
-            `INSERT INTO behavior_logs (interview_id, behavior_type) VALUES (?, ?)`,
-            [interviewId, behavior_type]
-        );
-
-        // count total flags for this behavior type in this interview
-        const [count] = await db.query(
-            `SELECT COUNT(*) as total FROM behavior_logs 
-             WHERE interview_id = ? AND behavior_type = ?`,
-            [interviewId, behavior_type]
-        );
-
-        res.status(201).json({
-            success: true,
-            message: 'Behavior logged',
-            total_flags: count[0].total
-        });
-
-    } catch (error) {
-        console.error('SaveBehaviorLog error:', error.message);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
-    }
-};
+const saveBehaviorLog = createBehaviorLogHandler(db);
 
 // ============================================
 // Over INTERVIEWS View
@@ -423,7 +512,8 @@ const getMyInterviews = async (req, res) => {
         }
 
         const [interviews] = await db.query(
-            `SELECT i.id, i.status, i.video_path, i.conducted_at,
+            `SELECT i.id, i.status, i.video_path, i.conducted_at, i.score,
+             i.obtained_marks, i.max_marks, i.review_status,
              j.title as job_title, jpp.company_name
              FROM interviews i
              LEFT JOIN jobs j ON i.job_id = j.id
@@ -500,6 +590,29 @@ const viewInterview = async (req, res) => {
         if (interview.responses) {
             try {
                 parsedResponses = JSON.parse(interview.responses);
+                if (parsedResponses && typeof parsedResponses === 'object' && !Array.isArray(parsedResponses)) {
+                    parsedResponses = {
+                        ...parsedResponses,
+                        questions: Array.isArray(parsedResponses.questions)
+                            ? parsedResponses.questions.map(question =>
+                                typeof question === 'string' ? question : question.question
+                            )
+                            : [],
+                        answers: Array.isArray(parsedResponses.answers)
+                            ? parsedResponses.answers.map(answer => ({
+                                question: answer.question,
+                                answer: answer.answer,
+                                timestamp: answer.timestamp,
+                                marks_obtained: answer.marks_obtained,
+                                max_marks: answer.max_marks,
+                                similarity_score: answer.similarity_score,
+                                keyword_coverage: answer.keyword_coverage,
+                                review_status: answer.review_status,
+                                evaluation_note: answer.evaluation_note
+                            }))
+                            : []
+                    };
+                }
             } catch (parseError) {
                 parsedResponses = interview.responses;
             }

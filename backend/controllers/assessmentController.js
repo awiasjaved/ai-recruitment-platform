@@ -1,4 +1,8 @@
 const db = require('../config/db');
+const { evaluateAnswer } = require('../services/answerEvaluator');
+const { claimEvaluation, markEvaluationFailed } = require('../services/evaluationClaims');
+const getEvaluationReviewStatus = require('../services/evaluationReview');
+const assessmentRubrics = require('../config/assessmentRubrics');
 
 // ============================================
 // QUESTION BANK - For Every Skill
@@ -120,6 +124,19 @@ const questionBank = {
           answer: 2, marks: 2 },
     ]
 };
+
+for (const [domain, questions] of Object.entries(questionBank)) {
+    for (const question of questions) {
+        if (question.type === 'subjective') {
+            const rubric = assessmentRubrics[domain]?.[question.question];
+            if (!rubric) {
+                throw new Error(`Missing assessment rubric for ${domain}: ${question.question}`);
+            }
+
+            Object.assign(question, rubric, { manual_configuration_required: false });
+        }
+    }
+}
 // ============================================
 // HELPER - Select random questions from the bank
 // ============================================
@@ -220,6 +237,8 @@ const startAssessment = async (req, res) => {
 // POST /api/assessment/submit/:id
 // ============================================
 const submitAssessment = async (req, res) => {
+    let evaluationClaimToken = null;
+
     try {
         const { answers } = req.body;
         const assessmentId = req.params.id;
@@ -255,16 +274,25 @@ const submitAssessment = async (req, res) => {
             });
         }
 
+        evaluationClaimToken = await claimEvaluation(db, 'assessments', assessmentId);
+        if (!evaluationClaimToken) {
+            return res.status(409).json({
+                success: false,
+                message: 'Assessment evaluation is already in progress or completed'
+            });
+        }
+
         // Questions parse 
         const questions = JSON.parse(assessment.questions);
 
-        // Score calculate 
         let totalScore = 0;
         let maxScore = 0;
+        let needsManualReview = false;
         const gradedAnswers = [];
 
-        questions.forEach((question, index) => {
-            maxScore += question.marks;
+        for (const [index, question] of questions.entries()) {
+            const questionMaxMarks = Number(question.marks);
+            maxScore += questionMaxMarks;
             const userAnswer = answers[index];
 
             if (question.type === 'mcq') {
@@ -277,37 +305,60 @@ const submitAssessment = async (req, res) => {
                     user_answer: userAnswer,
                     correct_answer: question.answer,
                     is_correct: isCorrect,
-                    marks_obtained: isCorrect ? question.marks : 0
+                    marks_obtained: isCorrect ? question.marks : 0,
+                    max_marks: questionMaxMarks,
+                    similarity_score: null,
+                    review_status: 'auto_graded'
                 });
             } else {
-                // Subjective - partial marks if answer is not empty and has some length
-                const hasAnswer = userAnswer && userAnswer.toString().trim().length > 10;
-                const subjectiveMarks = hasAnswer ? Math.floor(question.marks * 0.6) : 0;
-                totalScore += subjectiveMarks;
+                const evaluation = await evaluateAnswer(question, userAnswer);
+                if (evaluation.marks_obtained === null) {
+                    needsManualReview = true;
+                } else {
+                    totalScore += evaluation.marks_obtained;
+                }
 
                 gradedAnswers.push({
                     question: question.question,
                     user_answer: userAnswer,
-                    marks_obtained: subjectiveMarks,
-                    note: 'Subjective answer - partial marks here, manual review needed for final evaluation'
+                    ...evaluation,
+                    note: evaluation.evaluation_note
                 });
             }
-        });
+        }
 
-        // Percentage 
-        const percentage = Math.round((totalScore / maxScore) * 100);
+        const percentage = needsManualReview || maxScore === 0
+            ? null
+            : Math.round((totalScore / maxScore) * 100);
+        const reviewStatus = getEvaluationReviewStatus(gradedAnswers, needsManualReview, maxScore);
 
         // Assessment update
-        await db.query(
+        const [updated] = await db.query(
             `UPDATE assessments SET 
-             answers = ?, score = ?, status = 'completed'
-             WHERE id = ?`,
-            [JSON.stringify(gradedAnswers), percentage, assessmentId]
+             answers = ?, score = ?, obtained_marks = ?, max_marks = ?,
+             review_status = ?, evaluation_status = 'completed', status = 'completed',
+             evaluation_started_at = NULL, evaluation_claim_token = NULL
+             WHERE id = ? AND evaluation_status = 'evaluating'
+             AND evaluation_claim_token = ?`,
+            [
+                JSON.stringify(gradedAnswers),
+                percentage,
+                totalScore,
+                maxScore,
+                reviewStatus,
+                assessmentId,
+                evaluationClaimToken
+            ]
         );
+        if (updated.affectedRows !== 1) {
+            throw new Error('Assessment evaluation claim was lost before results could be saved');
+        }
+        evaluationClaimToken = null;
 
         // massge result
         let resultMessage = '';
-        if (percentage >= 80) resultMessage = ' Excellent performance!';
+        if (percentage === null) resultMessage = 'Awaiting manual review.';
+        else if (percentage >= 80) resultMessage = ' Excellent performance!';
         else if (percentage >= 60) resultMessage = ' Good performance!';
         else if (percentage >= 40) resultMessage = ' Average performance.';
         else resultMessage = 'Keep practicing!';
@@ -319,6 +370,7 @@ const submitAssessment = async (req, res) => {
                 score: percentage,
                 total_marks: maxScore,
                 obtained_marks: totalScore,
+                review_status: reviewStatus,
                 result_message: resultMessage,
                 graded_answers: gradedAnswers
             }
@@ -326,6 +378,18 @@ const submitAssessment = async (req, res) => {
 
     } catch (error) {
         console.error('SubmitAssessment error:', error.message);
+        if (evaluationClaimToken) {
+            try {
+                await markEvaluationFailed(db, 'assessments', req.params.id, evaluationClaimToken);
+            } catch (resetError) {
+                console.error('SubmitAssessment evaluation reset error:', resetError.message);
+            }
+
+            return res.status(503).json({
+                success: false,
+                message: 'Assessment evaluation failed. Please retry submission.'
+            });
+        }
         res.status(500).json({
             success: false,
             message: 'Server error',
@@ -353,7 +417,7 @@ const getMyAssessments = async (req, res) => {
         }
 
         const [assessments] = await db.query(
-            `SELECT id, skill_domain, score, status, taken_at
+            `SELECT id, skill_domain, score, obtained_marks, max_marks, review_status, status, taken_at
              FROM assessments 
              WHERE seeker_id = ?
              ORDER BY taken_at DESC`,
@@ -383,7 +447,8 @@ const getMyAssessments = async (req, res) => {
 const getAssessmentResult = async (req, res) => {
     try {
         const [assessments] = await db.query(
-            `SELECT a.id, a.skill_domain, a.score, a.answers, a.status, a.taken_at
+            `SELECT a.id, a.skill_domain, a.score, a.obtained_marks, a.max_marks,
+             a.review_status, a.answers, a.status, a.taken_at
              FROM assessments a
              JOIN job_seeker_profiles jsp ON a.seeker_id = jsp.id
              WHERE a.id = ? AND jsp.user_id = ?`,
@@ -405,6 +470,9 @@ const getAssessmentResult = async (req, res) => {
                 id: assessment.id,
                 skill_domain: assessment.skill_domain,
                 score: assessment.score,
+                obtained_marks: assessment.obtained_marks,
+                max_marks: assessment.max_marks,
+                review_status: assessment.review_status,
                 status: assessment.status,
                 taken_at: assessment.taken_at,
                 answers: assessment.answers ? JSON.parse(assessment.answers) : null

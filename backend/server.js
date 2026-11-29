@@ -2,6 +2,9 @@ const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
 const path = require('path');
+const db = require('./config/db');
+const { protect } = require('./middleware/authMiddleware');
+const createUploadAccessMiddleware = require('./middleware/uploadAccessMiddleware');
 
 // Load environment variables
 dotenv.config();
@@ -15,8 +18,13 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Static folder for uploaded files (CVs, videos)
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+// Uploaded documents are only served to authenticated, authorized users.
+app.use(
+    '/uploads',
+    protect,
+    createUploadAccessMiddleware(db),
+    express.static(path.join(__dirname, 'uploads'))
+);
 
 // ============================================
 // Routes Import
